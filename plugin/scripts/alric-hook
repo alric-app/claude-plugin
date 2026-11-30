@@ -1,0 +1,249 @@
+#!/bin/bash
+# Alric — porte « Claude travaille » (docs/porte-claude.md dans le dépôt de l'app).
+#
+# Dit à Alric si Claude Code travaille, pour ouvrir les modes de l'iPhone le
+# temps du travail. Règles de ce script :
+#   - n'écrit JAMAIS rien sur la sortie (Claude lirait la sortie de certains
+#     hooks comme du contexte) et sort toujours en 0 : il ne gêne jamais Claude ;
+#   - n'envoie QUE : l'événement, le numéro de session, l'heure. Jamais le texte
+#     des demandes, ni un fichier, ni un nom de dossier ou de projet ;
+#   - le réseau part en arrière-plan : le hook rend la main tout de suite.
+#
+# Événements : session-start, prompt, tool, stop (Stop ET StopFailure : une
+# erreur d'API, limite d'usage atteinte ou compte déconnecté, finit le tour
+# sans « Stop »), notification, session-end.
+# Le POULS (« je suis là » toutes les 25 s) tourne tant que Claude travaille ;
+# il surveille aussi le journal de la session pour repérer Échap (qui ne
+# déclenche aucun hook) et s'arrête si Claude Code n'existe plus.
+
+exec >/dev/null 2>&1
+set -u
+umask 077
+
+EVENT="${1:-}"
+INPUT="$(cat || true)"
+DIR="${XDG_CONFIG_HOME:-$HOME/.config}/alric"
+URL="https://qbuqijyumbroveaxujjw.supabase.co/functions/v1"
+# Clé PUBLIQUE de Supabase (la même que dans l'app) : ne donne aucun droit seule.
+PUBLISHABLE="sb_publishable_o2gUYpNUDZoN1kOOb3j5cA_tqyw4sZr"
+PULSE_SECONDS=25
+CHECK_SECONDS=5
+MAX_PULSE_SECONDS=$((4 * 3600))
+# Claude writes to the session's journal all the time while it works (every
+# message, every tool). Nothing written for this long = it no longer works,
+# whatever the reason (a hang, a case no hook reports). A tool that really
+# runs longer (a long build) restarts the work at its end (`tool`).
+QUIET_SECONDS=$((15 * 60))
+
+mkdir -p "$DIR/sessions" || exit 0
+
+log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >> "$DIR/journal.log"; }
+
+# Le journal ne grossit pas sans fin : on garde les 2 000 dernières lignes.
+trim_log() {
+  [ -f "$DIR/journal.log" ] || return
+  if [ "$(wc -l < "$DIR/journal.log")" -gt 4000 ]; then
+    tail -n 2000 "$DIR/journal.log" > "$DIR/journal.tmp" && mv "$DIR/journal.tmp" "$DIR/journal.log"
+  fi
+}
+
+field() { printf '%s' "$INPUT" | plutil -extract "$1" raw -o - - 2>/dev/null; }
+
+# Seules les sessions où une PERSONNE écrit comptent : terminal, app de bureau,
+# éditeurs. `claude -p`, les SDK et les scripts ne doivent jamais ouvrir le
+# téléphone (inconnu = ignoré : dans le doute, rien n'ouvre).
+interactive() {
+  case "${CLAUDE_CODE_ENTRYPOINT:-cli}" in
+    cli|claude-desktop|claude-vscode|claude-jetbrains) ;;
+    *) return 1 ;;
+  esac
+  [ "${CLAUDE_CODE_SESSION_ATTENDED:-1}" != "0" ]
+}
+
+SESSION="$(field session_id | tr -cd 'A-Za-z0-9_-' | cut -c1-80)"
+[ -n "$SESSION" ] || SESSION="unknown"
+STATE_FILE="$DIR/sessions/$SESSION.state"
+PULSE_FILE="$DIR/sessions/$SESSION.pulse"
+
+# ---------------------------------------------------------------------------
+# Appairage : la ligne copiée depuis Alric dépose un code d'usage unique ici ;
+# il est échangé une fois contre la clé de cet ordinateur, puis effacé.
+# ---------------------------------------------------------------------------
+pair_if_needed() {
+  [ -f "$DIR/pairing-code" ] || return 0
+  local code name response key
+  code="$(tr -cd 'A-Za-z0-9' < "$DIR/pairing-code" | cut -c1-8)"
+  [ ${#code} -eq 8 ] || { rm -f "$DIR/pairing-code"; log "pair code illisible"; return 0; }
+  # Printable ASCII only: a tab or a letter cut in half by `cut` made the
+  # JSON invalid and the code was lost (audit 2026-11-26).
+  name="$(scutil --get ComputerName 2>/dev/null | LC_ALL=C tr -cd ' -~' | tr -d '"\\' | cut -c1-60)"
+  # 4 s : le hook entier a 5 s, et l'appairage peut tourner dans le hook de la 1re demande.
+  response="$(curl -sS -m 4 -X POST "$URL/claude-pair" \
+    -H "apikey: $PUBLISHABLE" -H "Content-Type: application/json" \
+    --data "{\"code\":\"$code\",\"name\":\"${name:-Mac}\"}")"
+  key="$(printf '%s' "$response" | plutil -extract computerKey raw -o - - 2>/dev/null)"
+  if [ -n "$key" ]; then
+    printf '%s' "$key" > "$DIR/key" && chmod 600 "$DIR/key"
+    rm -f "$DIR/pairing-code"
+    log "pair ok"
+  elif printf '%s' "$response" | grep -q 'invalid_code\|too_many_computers\|bad_request'; then
+    # A clear no: the code is spent. Anything else (network, timeout) keeps
+    # it for the next hook.
+    rm -f "$DIR/pairing-code"
+    log "pair refused $(printf '%s' "$response" | tr -cd 'a-z_' | cut -c1-40)"
+  else
+    log "pair later (no answer)"
+  fi
+}
+
+key() { [ -f "$DIR/key" ] && tr -cd 'A-Za-z0-9_-' < "$DIR/key"; }
+
+send() {
+  local event="$1" k status
+  k="$(key)"
+  # First task right after pasting the line: the pairing may not have run yet.
+  if [ -z "$k" ] && [ -f "$DIR/pairing-code" ]; then pair_if_needed; k="$(key)"; fi
+  [ -n "$k" ] || return 0
+  # The key goes through curl's config on stdin, never on the command line
+  # (any process of the Mac can read another one's arguments).
+  local body="$DIR/sessions/$SESSION.$event.out"
+  status="$(printf 'header = "Authorization: Bearer %s"\n' "$k" | curl -sS -m 8 -K - \
+    -o "$body" -w '%{http_code}' -X POST "$URL/claude-signal" \
+    -H "apikey: $PUBLISHABLE" -H "Content-Type: application/json" \
+    --data "{\"event\":\"$event\",\"session\":\"$SESSION\",\"at\":$(date +%s)000}")"
+  log "$event session=$SESSION http=$status entry=${CLAUDE_CODE_ENTRYPOINT:-?}"
+  # Ordinateur retiré depuis Alric : la clé ne vaut plus rien, on l'oublie.
+  # Seulement sur le refus de la fonction elle-même, pas sur un 401 passager
+  # de la passerelle (il faudrait réappairer pour rien).
+  [ "$status" = "401" ] && grep -q '"unauthorized"' "$body" 2>/dev/null && rm -f "$DIR/key"
+  rm -f "$body"
+}
+
+# Signals of a session leave IN ORDER (a quick answer's « idle » must never
+# overtake its « start »), in the background so the hook returns at once.
+send_bg() {
+  (
+    local lock="$DIR/sessions/$SESSION.lock" tries=0
+    while ! mkdir "$lock" 2>/dev/null; do
+      tries=$((tries + 1)); [ "$tries" -gt 60 ] && rm -rf "$lock"; sleep 0.2
+    done
+    send "$1"
+    rmdir "$lock" 2>/dev/null
+  ) &
+}
+
+stop_pulse() {
+  if [ -f "$PULSE_FILE" ]; then
+    local pid
+    pid="$(tr -cd '0-9' < "$PULSE_FILE")"
+    # Only our own pulse: a number left from before a restart may now be
+    # another program of the user's (audit 2026-11-26).
+    if [ -n "$pid" ] && ps -o command= -p "$pid" 2>/dev/null | grep -q 'alric-hook'; then
+      kill "$pid" 2>/dev/null
+    fi
+    rm -f "$PULSE_FILE"
+  fi
+}
+
+# Le processus de Claude Code. `CLAUDE_PID` quand il est fourni (app de
+# bureau) ; sinon on remonte les parents du hook jusqu'au premier processus
+# « claude » : le parent direct est souvent un `sh -c` qui meurt aussitôt,
+# et le pouls aurait cru Claude Code fermé. Introuvable = vide : le pouls ne
+# vérifie plus le processus et le serveur coupe à 60 s sans pouls.
+find_claude() {
+  if [ -n "${CLAUDE_PID:-}" ] && kill -0 "$CLAUDE_PID" 2>/dev/null; then echo "$CLAUDE_PID"; return; fi
+  local pid=$PPID i=0 comm
+  while [ "$i" -lt 6 ] && [ -n "$pid" ] && [ "$pid" -gt 1 ] 2>/dev/null; do
+    comm="$(ps -o comm= -p "$pid" 2>/dev/null)"
+    case "$(basename "$comm" 2>/dev/null)" in *claude*|*Claude*) echo "$pid"; return ;; esac
+    pid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')"
+    i=$((i + 1))
+  done
+}
+CLAUDE="$(find_claude)"
+
+start_pulse() {
+  stop_pulse
+  local transcript start_size
+  transcript="$(field transcript_path)"
+  start_size=0
+  [ -f "$transcript" ] && start_size="$(wc -c < "$transcript" | tr -d ' ')"
+  (
+    elapsed=0
+    since_pulse=0
+    last_size="$start_size"
+    quiet=0
+    while [ "$elapsed" -lt "$MAX_PULSE_SECONDS" ]; do
+      sleep "$CHECK_SECONDS"
+      elapsed=$((elapsed + CHECK_SECONDS))
+      since_pulse=$((since_pulse + CHECK_SECONDS))
+      [ "$(cat "$STATE_FILE" 2>/dev/null)" = "working" ] || exit 0
+      if [ -n "$CLAUDE" ] && ! kill -0 "$CLAUDE" 2>/dev/null; then
+        echo ended > "$STATE_FILE"; send_bg end; rm -f "$PULSE_FILE"; exit 0
+      fi
+      if [ -f "$transcript" ]; then
+        # Échap ou Ctrl-C, ou une erreur d'API (limite d'usage atteinte,
+        # compte déconnecté : vu le 26/11, 28 min de « travaille » à tort) :
+        # Claude Code l'écrit dans le journal de la session.
+        if tail -c "+$((start_size + 1))" "$transcript" 2>/dev/null \
+            | grep -qE '"text":"\[Request interrupted by user|"isApiErrorMessage":true'; then
+          echo idle > "$STATE_FILE"; send_bg idle; rm -f "$PULSE_FILE"; exit 0
+        fi
+        size="$(wc -c < "$transcript" | tr -d ' ')"
+        if [ "$size" != "$last_size" ]; then last_size="$size"; quiet=0
+        else quiet=$((quiet + CHECK_SECONDS)); fi
+        if [ "$quiet" -ge "$QUIET_SECONDS" ]; then
+          echo idle > "$STATE_FILE"; send_bg idle; rm -f "$PULSE_FILE"; exit 0
+        fi
+      fi
+      if [ "$since_pulse" -ge "$PULSE_SECONDS" ]; then
+        since_pulse=0
+        send_bg pulse
+      fi
+    done
+    echo idle > "$STATE_FILE"; send_bg idle; rm -f "$PULSE_FILE"
+  ) &
+  echo $! > "$PULSE_FILE"
+  disown 2>/dev/null || true
+}
+
+begin_work() {
+  echo working > "$STATE_FILE"
+  start_pulse
+  send_bg start
+}
+
+case "$EVENT" in
+  session-start)
+    trim_log
+    pair_if_needed &
+    ;;
+  prompt)
+    interactive || { log "ignored entry=${CLAUDE_CODE_ENTRYPOINT:-?}"; exit 0; }
+    pair_if_needed
+    begin_work
+    ;;
+  tool)
+    # Claude reprend après une autorisation donnée (aucun autre hook ne le dit).
+    interactive || exit 0
+    [ "$(cat "$STATE_FILE" 2>/dev/null)" = "working" ] || begin_work
+    ;;
+  stop|notification)
+    # Fini, ou il attend ta réponse / ton autorisation : il ne travaille plus.
+    interactive || exit 0
+    if [ "$(cat "$STATE_FILE" 2>/dev/null)" = "working" ]; then
+      echo idle > "$STATE_FILE"
+      stop_pulse
+      send_bg idle
+    fi
+    ;;
+  session-end)
+    stop_pulse
+    if [ -f "$STATE_FILE" ]; then
+      rm -f "$STATE_FILE"
+      send_bg end
+    fi
+    find "$DIR/sessions" -name '*.state' -mtime +2 -delete 2>/dev/null
+    ;;
+esac
+exit 0

@@ -1,0 +1,11 @@
+{
+  "name": "alric",
+  "owner": { "name": "Alric", "url": "https://alric.app" },
+  "plugins": [
+    {
+      "name": "alric",
+      "source": "./plugin",
+      "description": "Opens your Alric modes on your iPhone while Claude Code is working, and blocks them again when it is done."
+    }
+  ]
+}
