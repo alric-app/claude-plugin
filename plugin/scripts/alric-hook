@@ -9,6 +9,8 @@
 #     des demandes, ni un fichier, ni un nom de dossier ou de projet ;
 #   - le réseau part en arrière-plan : le hook rend la main tout de suite.
 #
+# Envoie aussi la version du plugin (`v`).
+#
 # Événements : session-start, prompt, tool, stop (Stop ET StopFailure : une
 # erreur d'API, limite d'usage atteinte ou compte déconnecté, finit le tour
 # sans « Stop »), notification, session-end.
@@ -26,6 +28,9 @@ DIR="${XDG_CONFIG_HOME:-$HOME/.config}/alric"
 URL="https://qbuqijyumbroveaxujjw.supabase.co/functions/v1"
 # Clé PUBLIQUE de Supabase (la même que dans l'app) : ne donne aucun droit seule.
 PUBLISHABLE="sb_publishable_o2gUYpNUDZoN1kOOb3j5cA_tqyw4sZr"
+# Version du plugin, envoyée avec chaque signal (`v`, depuis la 0.1.3) : le
+# serveur sait ainsi à quels Mac il parle. La même que dans plugin.json.
+PLUGIN_VERSION="0.1.3"
 PULSE_SECONDS=25
 CHECK_SECONDS=5
 MAX_PULSE_SECONDS=$((4 * 3600))
@@ -110,7 +115,7 @@ send() {
   status="$(printf 'header = "Authorization: Bearer %s"\n' "$k" | curl -sS -m 8 -K - \
     -o "$body" -w '%{http_code}' -X POST "$URL/claude-signal" \
     -H "apikey: $PUBLISHABLE" -H "Content-Type: application/json" \
-    --data "{\"event\":\"$event\",\"session\":\"$SESSION\",\"at\":$(date +%s)000}")"
+    --data "{\"event\":\"$event\",\"session\":\"$SESSION\",\"at\":$(date +%s)000,\"v\":\"$PLUGIN_VERSION\"}")"
   log "$event session=$SESSION http=$status entry=${CLAUDE_CODE_ENTRYPOINT:-?}"
   # Ordinateur retiré depuis Alric : la clé ne vaut plus rien, on l'oublie.
   # Seulement sur le refus de la fonction elle-même, pas sur un 401 passager
