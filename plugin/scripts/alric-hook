@@ -11,6 +11,21 @@
 #
 # Envoie aussi la version du plugin (`v`).
 #
+# 0.1.4 (17/12) : une commande avait affiché un fichier binaire ; son octet nul
+# (« \u0000 » dans le JSON du hook) faisait refuser TOUT le JSON à `plutil`.
+# Sans numéro de session, le plugin ouvrait une session « unknown » que rien ne
+# pouvait fermer (aucun « Stop » ne porte ce nom) et qui ne surveillait aucun
+# journal : « Claude travaille » pendant des heures. Désormais : les champs sont
+# relus même quand `plutil` refuse ; sans numéro de session ou sans journal à
+# surveiller, le plugin ne fait RIEN (dans le doute, le téléphone reste fermé).
+# Aussi : « start », « idle » et « end » sont réessayés si le réseau les perd ;
+# un verrou laissé par un plugin tué est repris tout de suite (il retardait
+# tout de 12 s) ; une session notée « travaille » sans pouls vivant (Mac
+# redémarré) repart au premier outil ; deux outils finis ensemble ne lancent
+# qu'un pouls ; l'état est écrit d'un coup (jamais lu à moitié) ; au moment
+# de partir, un signal périmé est jeté (un « start » retardé ne passe jamais
+# après le « idle » qui le suit).
+#
 # Événements : session-start, prompt, tool, stop (Stop ET StopFailure : une
 # erreur d'API, limite d'usage atteinte ou compte déconnecté, finit le tour
 # sans « Stop »), notification, session-end.
@@ -21,6 +36,8 @@
 exec >/dev/null 2>&1
 set -u
 umask 077
+# La porte n'existe que sur Mac (plutil, scutil, stat -f) : ailleurs, rien.
+[ "$(uname -s)" = "Darwin" ] || exit 0
 
 EVENT="${1:-}"
 INPUT="$(cat || true)"
@@ -30,7 +47,7 @@ URL="https://qbuqijyumbroveaxujjw.supabase.co/functions/v1"
 PUBLISHABLE="sb_publishable_o2gUYpNUDZoN1kOOb3j5cA_tqyw4sZr"
 # Version du plugin, envoyée avec chaque signal (`v`, depuis la 0.1.3) : le
 # serveur sait ainsi à quels Mac il parle. La même que dans plugin.json.
-PLUGIN_VERSION="0.1.3"
+PLUGIN_VERSION="0.1.4"
 PULSE_SECONDS=25
 CHECK_SECONDS=5
 MAX_PULSE_SECONDS=$((4 * 3600))
@@ -52,7 +69,21 @@ trim_log() {
   fi
 }
 
-field() { printf '%s' "$INPUT" | plutil -extract "$1" raw -o - - 2>/dev/null; }
+# A top-level text field of the hook's JSON. `plutil` refuses the WHOLE input
+# as soon as one character of it has no place in a property list: a NUL
+# (« \u0000 ») or half an emoji in a tool's output (17/12: a binary file shown
+# by a command). Then a plain search in the head of the input, where Claude
+# Code writes `session_id` and `transcript_path` before anything else. A key
+# inside a text value never matches: its quotes are escaped there (\").
+field() {
+  local v
+  v="$(printf '%s' "$INPUT" | plutil -extract "$1" raw -o - - 2>/dev/null)"
+  if [ -z "$v" ]; then
+    v="$(printf '%s' "$INPUT" | head -c 4096 | LC_ALL=C grep -ao "\"$1\"[[:space:]]*:[[:space:]]*\"[^\"\\\\]*\"" | head -n 1 \
+      | LC_ALL=C sed -e 's/^[^:]*:[[:space:]]*"//' -e 's/"$//')"
+  fi
+  printf '%s' "$v"
+}
 
 # Seules les sessions où une PERSONNE écrit comptent : terminal, app de bureau,
 # éditeurs. `claude -p`, les SDK et les scripts ne doivent jamais ouvrir le
@@ -65,8 +96,32 @@ interactive() {
   [ "${CLAUDE_CODE_SESSION_ATTENDED:-1}" != "0" ]
 }
 
+# Kills a pulse by its file, only if the number is still one of ours: a number
+# left from before a restart may now be another program (audit 2026-11-26).
+kill_pulse_file() {
+  [ -f "$1" ] || return 0
+  local pid
+  pid="$(tr -cd '0-9' < "$1")"
+  if [ -n "$pid" ] && ps -o command= -p "$pid" 2>/dev/null | grep -q 'alric-hook'; then
+    kill "$pid" 2>/dev/null
+  fi
+  rm -f "$1"
+}
+
+# A pulse left by plugin 0.1.3 under the name « unknown » never stops by
+# itself: any event of any session ends it.
+if [ -f "$DIR/sessions/unknown.pulse" ] || [ -f "$DIR/sessions/unknown.state" ]; then
+  kill_pulse_file "$DIR/sessions/unknown.pulse"
+  rm -f "$DIR/sessions/unknown.state"
+  log "unknown pulse stopped"
+fi
+
 SESSION="$(field session_id | tr -cd 'A-Za-z0-9_-' | cut -c1-80)"
-[ -n "$SESSION" ] || SESSION="unknown"
+# No session number = no way to ever stop what would start: do nothing.
+if [ ${#SESSION} -lt 8 ]; then
+  log "no session id ($EVENT): ignored"
+  exit 0
+fi
 STATE_FILE="$DIR/sessions/$SESSION.state"
 PULSE_FILE="$DIR/sessions/$SESSION.pulse"
 
@@ -111,12 +166,25 @@ send() {
   [ -n "$k" ] || return 0
   # The key goes through curl's config on stdin, never on the command line
   # (any process of the Mac can read another one's arguments).
-  local body="$DIR/sessions/$SESSION.$event.out"
-  status="$(printf 'header = "Authorization: Bearer %s"\n' "$k" | curl -sS -m 8 -K - \
-    -o "$body" -w '%{http_code}' -X POST "$URL/claude-signal" \
-    -H "apikey: $PUBLISHABLE" -H "Content-Type: application/json" \
-    --data "{\"event\":\"$event\",\"session\":\"$SESSION\",\"at\":$(date +%s)000,\"v\":\"$PLUGIN_VERSION\"}")"
-  log "$event session=$SESSION http=$status entry=${CLAUDE_CODE_ENTRYPOINT:-?}"
+  local body="$DIR/sessions/$SESSION.$event.out" tries=0
+  # « start », « idle », « end » are worth retrying: a lost « idle » left the
+  # phone open up to its lease end, a lost « start » kept it shut the whole
+  # turn. A pulse is not: the next one leaves in 25 s.
+  while :; do
+    status="$(printf 'header = "Authorization: Bearer %s"\n' "$k" | curl -sS -m 8 -K - \
+      -o "$body" -w '%{http_code}' -X POST "$URL/claude-signal" \
+      -H "apikey: $PUBLISHABLE" -H "Content-Type: application/json" \
+      --data "{\"event\":\"$event\",\"session\":\"$SESSION\",\"at\":$(date +%s)000,\"v\":\"$PLUGIN_VERSION\"}")"
+    log "$event session=$SESSION http=$status entry=${CLAUDE_CODE_ENTRYPOINT:-?}"
+    case "$status" in
+      429) ;;
+      2??|4??) break ;;
+    esac
+    tries=$((tries + 1))
+    [ "$event" = "pulse" ] || [ "$tries" -ge 4 ] && break
+    sleep $((tries * 3))
+    fresh "$event" || break
+  done
   # Ordinateur retiré depuis Alric : la clé ne vaut plus rien, on l'oublie.
   # Seulement sur le refus de la fonction elle-même, pas sur un 401 passager
   # de la passerelle (il faudrait réappairer pour rien).
@@ -124,31 +192,67 @@ send() {
   rm -f "$body"
 }
 
+# Is this signal still true now? The lock lets signals leave one at a time,
+# not in the order they were made: a « start » held up behind a slow send
+# must never land after the « idle » that followed it (the server would
+# believe Claude works). « end » always leaves.
+fresh() {
+  local now
+  now="$(cat "$STATE_FILE" 2>/dev/null)"
+  case "$1" in
+    start|pulse) [ "$now" = "working" ] ;;
+    idle) [ "$now" != "working" ] ;;
+    *) return 0 ;;
+  esac
+}
+
 # Signals of a session leave IN ORDER (a quick answer's « idle » must never
 # overtake its « start »), in the background so the hook returns at once.
+# The lock holds its owner's number: a lock whose owner is gone (killed, Mac
+# restarted) is taken over at once. Before 0.1.4 it was broken after 12 s,
+# which also broke the order when a send was simply slow.
+take_lock() {
+  local lock="$1" me="$2" waited=0 holder age
+  while ! mkdir "$lock" 2>/dev/null; do
+    holder="$(tr -cd '0-9' < "$lock/pid" 2>/dev/null)"
+    age=$(( $(date +%s) - $(stat -f %m "$lock" 2>/dev/null || echo 0) ))
+    if { [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; } \
+        || { [ -z "$holder" ] && [ "$age" -gt 5 ]; } || [ "$waited" -gt 450 ]; then
+      rm -rf "$lock"
+      continue
+    fi
+    waited=$((waited + 1)); sleep 0.2
+  done
+  echo "$me" > "$lock/pid"
+}
+
 send_bg() {
   (
-    local lock="$DIR/sessions/$SESSION.lock" tries=0
-    while ! mkdir "$lock" 2>/dev/null; do
-      tries=$((tries + 1)); [ "$tries" -gt 60 ] && rm -rf "$lock"; sleep 0.2
-    done
-    send "$1"
-    rmdir "$lock" 2>/dev/null
+    local lock="$DIR/sessions/$SESSION.lock" me
+    me="$(exec sh -c 'echo $PPID')"   # this subshell's own number (bash 3.2 has no BASHPID)
+    take_lock "$lock" "$me"
+    fresh "$1" && send "$1"
+    rm -rf "$lock"
   ) &
 }
 
-stop_pulse() {
-  if [ -f "$PULSE_FILE" ]; then
-    local pid
-    pid="$(tr -cd '0-9' < "$PULSE_FILE")"
-    # Only our own pulse: a number left from before a restart may now be
-    # another program of the user's (audit 2026-11-26).
-    if [ -n "$pid" ] && ps -o command= -p "$pid" 2>/dev/null | grep -q 'alric-hook'; then
-      kill "$pid" 2>/dev/null
-    fi
-    rm -f "$PULSE_FILE"
-  fi
+# The state is written in one go: a pulse never reads it half-written.
+set_state() {
+  local tmp="$STATE_FILE.$RANDOM$RANDOM"
+  printf '%s\n' "$1" > "$tmp" && mv -f "$tmp" "$STATE_FILE"
 }
+
+# Is this session's pulse running? (It may have died with a restart.)
+pulse_alive() {
+  local pid
+  [ -f "$PULSE_FILE" ] || return 1
+  pid="$(tr -cd '0-9' < "$PULSE_FILE")"
+  [ -n "$pid" ] && ps -o command= -p "$pid" 2>/dev/null | grep -q 'alric-hook'
+}
+
+stop_pulse() { kill_pulse_file "$PULSE_FILE"; }
+
+size_of() { stat -f %z "$1" 2>/dev/null || echo 0; }
 
 # Le processus de Claude Code. `CLAUDE_PID` quand il est fourni (app de
 # bureau) ; sinon on remonte les parents du hook jusqu'au premier processus
@@ -169,14 +273,12 @@ CLAUDE="$(find_claude)"
 
 start_pulse() {
   stop_pulse
-  local transcript start_size
-  transcript="$(field transcript_path)"
-  start_size=0
-  [ -f "$transcript" ] && start_size="$(wc -c < "$transcript" | tr -d ' ')"
+  local transcript="$1" start_size
+  start_size="$(size_of "$transcript")"
   (
     elapsed=0
     since_pulse=0
-    last_size="$start_size"
+    scanned="$start_size"
     quiet=0
     while [ "$elapsed" -lt "$MAX_PULSE_SECONDS" ]; do
       sleep "$CHECK_SECONDS"
@@ -184,43 +286,61 @@ start_pulse() {
       since_pulse=$((since_pulse + CHECK_SECONDS))
       [ "$(cat "$STATE_FILE" 2>/dev/null)" = "working" ] || exit 0
       if [ -n "$CLAUDE" ] && ! kill -0 "$CLAUDE" 2>/dev/null; then
-        echo ended > "$STATE_FILE"; send_bg end; rm -f "$PULSE_FILE"; exit 0
+        set_state ended; send_bg end; rm -f "$PULSE_FILE"; exit 0
       fi
-      if [ -f "$transcript" ]; then
+      size="$(size_of "$transcript")"
+      if [ "$size" -gt "$scanned" ]; then
         # Échap ou Ctrl-C, ou une erreur d'API (limite d'usage atteinte,
         # compte déconnecté : vu le 26/11, 28 min de « travaille » à tort) :
-        # Claude Code l'écrit dans le journal de la session.
-        if tail -c "+$((start_size + 1))" "$transcript" 2>/dev/null \
+        # Claude Code l'écrit dans le journal de la session. Seuls les octets
+        # NOUVEAUX sont lus (plus 1 Ko de recouvrement) : relire tout le tour
+        # à chaque fois prenait des secondes sur un long tour, et le pouls
+        # partait toutes les 36 s au lieu de 25 (17/12).
+        from=$((scanned - 1024)); [ "$from" -lt "$start_size" ] && from="$start_size"
+        if tail -c "+$((from + 1))" "$transcript" 2>/dev/null | head -c "$((size - from))" \
             | grep -qE '"text":"\[Request interrupted by user|"isApiErrorMessage":true'; then
-          echo idle > "$STATE_FILE"; send_bg idle; rm -f "$PULSE_FILE"; exit 0
+          set_state idle; send_bg idle; rm -f "$PULSE_FILE"; exit 0
         fi
-        size="$(wc -c < "$transcript" | tr -d ' ')"
-        if [ "$size" != "$last_size" ]; then last_size="$size"; quiet=0
-        else quiet=$((quiet + CHECK_SECONDS)); fi
-        if [ "$quiet" -ge "$QUIET_SECONDS" ]; then
-          echo idle > "$STATE_FILE"; send_bg idle; rm -f "$PULSE_FILE"; exit 0
-        fi
+        scanned="$size"; quiet=0
+      else
+        # Rien d'écrit, ou le journal n'existe pas (encore) : ça compte comme
+        # du silence. Un journal qui ne vient jamais ferme donc aussi.
+        [ "$size" -lt "$scanned" ] && scanned="$size"
+        quiet=$((quiet + CHECK_SECONDS))
+      fi
+      if [ "$quiet" -ge "$QUIET_SECONDS" ]; then
+        set_state idle; send_bg idle; rm -f "$PULSE_FILE"; exit 0
       fi
       if [ "$since_pulse" -ge "$PULSE_SECONDS" ]; then
         since_pulse=0
         send_bg pulse
       fi
     done
-    echo idle > "$STATE_FILE"; send_bg idle; rm -f "$PULSE_FILE"
+    set_state idle; send_bg idle; rm -f "$PULSE_FILE"
   ) &
   echo $! > "$PULSE_FILE"
   disown 2>/dev/null || true
 }
 
 begin_work() {
-  echo working > "$STATE_FILE"
-  start_pulse
+  local transcript
+  transcript="$(field transcript_path)"
+  # The session's journal is what notices the end of the work when no hook
+  # says it (Échap, an API error, a hang). Without it, never open the phone.
+  if [ -z "$transcript" ]; then
+    log "no transcript ($EVENT) session=$SESSION: ignored"
+    return 0
+  fi
+  set_state working
+  start_pulse "$transcript"
   send_bg start
 }
 
 case "$EVENT" in
   session-start)
     trim_log
+    # Locks left by a killed plugin (one dated 15/12 was found on 17/12).
+    find "$DIR/sessions" \( -name '*.lock' -o -name '*.begin' \) -type d -mmin +60 -exec rm -rf {} + 2>/dev/null
     pair_if_needed &
     ;;
   prompt)
@@ -229,16 +349,27 @@ case "$EVENT" in
     begin_work
     ;;
   tool)
-    # Claude reprend après une autorisation donnée (aucun autre hook ne le dit).
+    # Claude reprend après une autorisation donnée (aucun autre hook ne le dit),
+    # ou une session notée « travaille » a perdu son pouls (Mac redémarré).
     interactive || exit 0
-    [ "$(cat "$STATE_FILE" 2>/dev/null)" = "working" ] || begin_work
+    [ "$(cat "$STATE_FILE" 2>/dev/null)" = "working" ] && pulse_alive && exit 0
+    # Several tools may end together: the first hook starts, the others leave.
+    BEGIN="$DIR/sessions/$SESSION.begin"
+    if ! mkdir "$BEGIN" 2>/dev/null; then
+      [ $(( $(date +%s) - $(stat -f %m "$BEGIN" 2>/dev/null || echo 0) )) -gt 10 ] || exit 0
+      rm -rf "$BEGIN"; mkdir "$BEGIN" 2>/dev/null || exit 0
+    fi
+    begin_work
+    rmdir "$BEGIN" 2>/dev/null
     ;;
   stop|notification)
     # Fini, ou il attend ta réponse / ton autorisation : il ne travaille plus.
     interactive || exit 0
+    trim_log
+    # The pulse stops in every case: one must never outlive its session's end.
+    stop_pulse
     if [ "$(cat "$STATE_FILE" 2>/dev/null)" = "working" ]; then
-      echo idle > "$STATE_FILE"
-      stop_pulse
+      set_state idle
       send_bg idle
     fi
     ;;
