@@ -5,37 +5,75 @@
 # temps du travail. Règles de ce script :
 #   - n'écrit JAMAIS rien sur la sortie (Claude lirait la sortie de certains
 #     hooks comme du contexte) et sort toujours en 0 : il ne gêne jamais Claude ;
-#   - n'envoie QUE : l'événement, le numéro de session, l'heure. Jamais le texte
-#     des demandes, ni un fichier, ni un nom de dossier ou de projet ;
+#   - n'envoie QUE : l'événement, le numéro de session, l'heure, la version du
+#     plugin. Jamais le texte des demandes, ni un fichier, ni un nom de dossier
+#     ou de projet ;
+#   - ne croit QUE ce que Claude Code lui donne par ses hooks (leur doc
+#     officielle : code.claude.com/docs/en/hooks). Il ne lit jamais le journal
+#     de la session : sa forme n'est écrite nulle part et change d'une version
+#     à l'autre (voir 0.1.5) ;
 #   - le réseau part en arrière-plan : le hook rend la main tout de suite.
 #
-# Envoie aussi la version du plugin (`v`).
+# LA RÈGLE D'ÉTAT (0.1.5, 19/12) :
+#   « travaille » tant que le tour de l'agent principal est en cours, OU qu'un
+#   de ses sous-agents travaille encore après la fin de ce tour ;
+#   « fini » quand tout s'est arrêté, quand Claude attend l'utilisateur
+#   (autorisation, question), à Échap, ou sur une erreur d'API ;
+#   une commande laissée en arrière-plan n'est pas Claude qui travaille : elle
+#   ne compte jamais.
+# Ce que le plugin sait, et d'où :
+#   - le tour de l'agent principal : ouvert par `UserPromptSubmit` (une demande,
+#     ou Claude Code qui le réveille avec le résultat d'une tâche), fermé par
+#     `Stop`, `StopFailure` (erreur d'API) ou `Interrupt` (Échap) ;
+#   - les sous-agents encore au travail une fois ce tour fini : la liste que
+#     Claude Code donne à `Stop` (`background_tasks`), moins ceux que
+#     `SubagentStop` annonce finis ;
+#   - un outil fini (`PostToolUse`) prouve que son agent travaille : c'est ce
+#     qui rattrape tout ce qu'aucun hook n'a annoncé (une sorte d'agent que
+#     cette version ne connaît pas, un tour repris sans `UserPromptSubmit`) ;
+#   - dans le doute c'est « fini » : quand personne ne dit qui travaille
+#     encore (Échap, erreur d'API), plus personne n'est censé travailler, et
+#     15 min sans le moindre signe de vie ferment toujours.
+#
+# 0.1.5 (19/12) : avant, « Stop » disait « fini » à la fin du tour de l'agent
+# principal même quand ses sous-agents travaillaient encore, et leur outil
+# suivant redisait « travaille » 1 à 4 s plus tard : le téléphone se rebloquait
+# entre les deux (33 fois en 48 h). Autre cause, 10 fois : le plugin lisait le
+# journal de la session pour y trouver Échap et les erreurs d'API, et Claude
+# Code y réécrit un Échap ancien à chaque compactage de la conversation. Ces
+# deux fins de tour ont leur hook (`Interrupt` depuis Claude Code 2.1.335,
+# `StopFailure`) : le journal n'est plus lu du tout. Avec un Claude Code plus
+# ancien, Échap n'est vu qu'au silence qui suit (15 min au plus). Retiré
+# aussi : le plafond de 4 h du pouls, qui faisait dire « fini » puis
+# « travaille » au milieu d'un long travail.
 #
 # 0.1.4 (17/12) : une commande avait affiché un fichier binaire ; son octet nul
 # (« \u0000 » dans le JSON du hook) faisait refuser TOUT le JSON à `plutil`.
 # Sans numéro de session, le plugin ouvrait une session « unknown » que rien ne
-# pouvait fermer (aucun « Stop » ne porte ce nom) et qui ne surveillait aucun
-# journal : « Claude travaille » pendant des heures. Désormais : les champs sont
-# relus même quand `plutil` refuse ; sans numéro de session ou sans journal à
-# surveiller, le plugin ne fait RIEN (dans le doute, le téléphone reste fermé).
-# Aussi : « start », « idle » et « end » sont réessayés si le réseau les perd ;
-# un verrou laissé par un plugin tué est repris tout de suite (il retardait
-# tout de 12 s) ; une session notée « travaille » sans pouls vivant (Mac
-# redémarré) repart au premier outil ; deux outils finis ensemble ne lancent
-# qu'un pouls ; l'état est écrit d'un coup (jamais lu à moitié) ; au moment
-# de partir, un signal périmé est jeté (un « start » retardé ne passe jamais
-# après le « idle » qui le suit).
+# pouvait fermer (aucun « Stop » ne porte ce nom) : « Claude travaille » pendant
+# des heures. Désormais : les champs sont relus même quand `plutil` refuse, et
+# sans numéro de session le plugin ne fait RIEN. Aussi : « start », « idle » et
+# « end » sont réessayés si le réseau les perd ; un verrou laissé par un plugin
+# tué est repris tout de suite (il retardait tout de 12 s) ; une session notée
+# « travaille » sans pouls vivant (Mac redémarré) repart au premier outil ;
+# deux outils finis ensemble ne lancent qu'un pouls ; l'état est écrit d'un
+# coup (jamais lu à moitié) ; au moment de partir, un signal périmé est jeté
+# (un « start » retardé ne passe jamais après le « idle » qui le suit).
 #
-# Événements : session-start, prompt, tool, stop (Stop ET StopFailure : une
-# erreur d'API, limite d'usage atteinte ou compte déconnecté, finit le tour
-# sans « Stop »), notification, session-end.
-# Le POULS (« je suis là » toutes les 25 s) tourne tant que Claude travaille ;
-# il surveille aussi le journal de la session pour repérer Échap (qui ne
-# déclenche aucun hook) et s'arrête si Claude Code n'existe plus.
+# Événements : session-start, prompt, tool, stop, stop-failure, interrupt,
+# subagent-stop, notification, session-end.
+# Le POULS (« je suis là » toutes les 25 s) tourne tant que Claude travaille.
+# C'est aussi lui qui ferme quand aucun hook ne le dit : Claude Code n'existe
+# plus, plus aucun signe de vie depuis 15 min, ou le dernier sous-agent a fini
+# sans que l'agent principal reprenne.
 
 exec >/dev/null 2>&1
 set -u
 umask 077
+# Only the Mac's own tools, whatever PATH the session was started with: a GNU
+# `stat` does not read `-f %m`, and the computer's key must go to the real
+# `curl`, never to one a project put first in the PATH.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
 # La porte n'existe que sur Mac (plutil, scutil, stat -f) : ailleurs, rien.
 [ "$(uname -s)" = "Darwin" ] || exit 0
 
@@ -47,15 +85,23 @@ URL="https://qbuqijyumbroveaxujjw.supabase.co/functions/v1"
 PUBLISHABLE="sb_publishable_o2gUYpNUDZoN1kOOb3j5cA_tqyw4sZr"
 # Version du plugin, envoyée avec chaque signal (`v`, depuis la 0.1.3) : le
 # serveur sait ainsi à quels Mac il parle. La même que dans plugin.json.
-PLUGIN_VERSION="0.1.4"
+PLUGIN_VERSION="0.1.5"
 PULSE_SECONDS=25
 CHECK_SECONDS=5
-MAX_PULSE_SECONDS=$((4 * 3600))
-# Claude writes to the session's journal all the time while it works (every
-# message, every tool). Nothing written for this long = it no longer works,
-# whatever the reason (a hang, a case no hook reports). A tool that really
-# runs longer (a long build) restarts the work at its end (`tool`).
+# A prompt received, or a tool finished by any agent of the session, is a sign
+# of life. None for this long = nobody works any more, whatever the reason (a
+# hang, a sub-agent gone without a word, an Esc no hook reported). A tool that
+# really runs longer (a long build) restarts the work at its end (`tool`).
 QUIET_SECONDS=$((15 * 60))
+# When its last background sub-agent ends, Claude Code hands the result to the
+# main agent, whose new turn starts within a second (seen 19/12: 0.1 to 1 s).
+# The pulse closes only if no turn has come after this many checks (10 to
+# 15 s): closing at once would re-block the phone for that second.
+HANDOVER_CHECKS=3
+# Hooks run side by side: one started by the last tool of a turn may get here
+# after the hook that closed this turn. For this long after « idle », a
+# finished tool belongs to what was just closed and reopens nothing.
+STRAGGLER_SECONDS=2
 
 mkdir -p "$DIR/sessions" || exit 0
 
@@ -73,8 +119,8 @@ trim_log() {
 # as soon as one character of it has no place in a property list: a NUL
 # (« \u0000 ») or half an emoji in a tool's output (17/12: a binary file shown
 # by a command). Then a plain search in the head of the input, where Claude
-# Code writes `session_id` and `transcript_path` before anything else. A key
-# inside a text value never matches: its quotes are escaped there (\").
+# Code writes `session_id` before anything else. A key inside a text value
+# never matches: its quotes are escaped there (\").
 field() {
   local v
   v="$(printf '%s' "$INPUT" | plutil -extract "$1" raw -o - - 2>/dev/null)"
@@ -122,8 +168,15 @@ if [ ${#SESSION} -lt 8 ]; then
   log "no session id ($EVENT): ignored"
   exit 0
 fi
+# What the server was last told: « working », « idle » or « ended ».
 STATE_FILE="$DIR/sessions/$SESSION.state"
 PULSE_FILE="$DIR/sessions/$SESSION.pulse"
+# What the session's agents do. The main agent: this file exists while its
+# turn runs. Its sub-agents: one file each, for those still at work once that
+# turn is over (during the turn, the turn alone says « working »). Each file's
+# date is its agent's last sign of life.
+TURN_FILE="$DIR/sessions/$SESSION.turn"
+AGENTS_DIR="$DIR/sessions/$SESSION.agents"
 
 # ---------------------------------------------------------------------------
 # Appairage : la ligne copiée depuis Alric dépose un code d'usage unique ici ;
@@ -138,7 +191,8 @@ pair_if_needed() {
   # JSON invalid and the code was lost (audit 2026-11-26).
   name="$(scutil --get ComputerName 2>/dev/null | LC_ALL=C tr -cd ' -~' | tr -d '"\\' | cut -c1-60)"
   # 4 s : le hook entier a 5 s, et l'appairage peut tourner dans le hook de la 1re demande.
-  response="$(curl -sS -m 4 -X POST "$URL/claude-pair" \
+  # `-q` first: curl must not read a ~/.curlrc (a proxy, a relaxed TLS check).
+  response="$(curl -q -sS -m 4 -X POST "$URL/claude-pair" \
     -H "apikey: $PUBLISHABLE" -H "Content-Type: application/json" \
     --data "{\"code\":\"$code\",\"name\":\"${name:-Mac}\"}")"
   key="$(printf '%s' "$response" | plutil -extract computerKey raw -o - - 2>/dev/null)"
@@ -171,7 +225,7 @@ send() {
   # phone open up to its lease end, a lost « start » kept it shut the whole
   # turn. A pulse is not: the next one leaves in 25 s.
   while :; do
-    status="$(printf 'header = "Authorization: Bearer %s"\n' "$k" | curl -sS -m 8 -K - \
+    status="$(printf 'header = "Authorization: Bearer %s"\n' "$k" | curl -q -sS -m 8 -K - \
       -o "$body" -w '%{http_code}' -X POST "$URL/claude-signal" \
       -H "apikey: $PUBLISHABLE" -H "Content-Type: application/json" \
       --data "{\"event\":\"$event\",\"session\":\"$SESSION\",\"at\":$(date +%s)000,\"v\":\"$PLUGIN_VERSION\"}")"
@@ -252,13 +306,76 @@ pulse_alive() {
 
 stop_pulse() { kill_pulse_file "$PULSE_FILE"; }
 
-size_of() { stat -f %z "$1" 2>/dev/null || echo 0; }
+# Does the server believe Claude works, with a pulse to keep telling it?
+working_with_pulse() { [ "$(cat "$STATE_FILE" 2>/dev/null)" = "working" ] && pulse_alive; }
+
+# Was « idle » said a moment ago? (see STRAGGLER_SECONDS)
+just_closed() {
+  [ "$(cat "$STATE_FILE" 2>/dev/null)" = "idle" ] \
+    && [ $(( $(date +%s) - $(stat -f %m "$STATE_FILE" 2>/dev/null || echo 0) )) -lt "$STRAGGLER_SECONDS" ]
+}
+
+# Is a sub-agent still at work, the main agent's turn being over?
+agents_left() { [ -n "$(ls -A "$AGENTS_DIR" 2>/dev/null)" ]; }
+
+# Nobody of this session works any more, as far as anyone can tell.
+forget_everyone() { rm -f "$TURN_FILE"; rm -rf "$AGENTS_DIR"; }
+
+# The last sign of life of the session's agents (Unix time), 0 when nobody is
+# at work: neither a turn of the main agent nor a sub-agent after it.
+last_sign_at() {
+  local f t newest=0
+  for f in "$TURN_FILE" "$AGENTS_DIR"/*; do
+    t="$(stat -f %m "$f" 2>/dev/null)" || continue
+    [ "$t" -gt "$newest" ] && newest="$t"
+  done
+  echo "$newest"
+}
+
+# The sub-agents Claude Code itself lists as still running when the main
+# agent's turn ends (`background_tasks` of the Stop hook), one id per line.
+# Fails when the list is not given (an older Claude Code) or cannot be read:
+# what the plugin saw of the sub-agents then stands. Only what is Claude at
+# work on this Mac counts: a shell command, a monitor, a cloud session or an
+# MCP task left in the background never does, so it can never hold the phone
+# open. A kind of task this version does not know does not count either; if
+# it is an agent, its first finished tool says so (`tool`). The kinds met are
+# written to the journal: a new one shows there.
+background_agents() {
+  local n i=0 kind id kinds=""
+  n="$(printf '%s' "$INPUT" | plutil -extract background_tasks raw -o - - 2>/dev/null)" || return 1
+  case "$n" in ''|*[!0-9]*) return 1 ;; esac
+  while [ "$i" -lt "$n" ] && [ "$i" -lt 100 ]; do
+    kind="$(printf '%s' "$INPUT" | plutil -extract "background_tasks.$i.type" raw -o - - 2>/dev/null | tr -cd 'A-Za-z0-9_ -' | cut -c1-30)"
+    kinds="$kinds [$kind]"
+    case "$kind" in
+      subagent|workflow)
+        id="$(printf '%s' "$INPUT" | plutil -extract "background_tasks.$i.id" raw -o - - 2>/dev/null | tr -cd 'A-Za-z0-9_-' | cut -c1-80)"
+        echo "${id:-task$i}" ;;
+    esac
+    i=$((i + 1))
+  done
+  [ "$n" -eq 0 ] || log "stop session=$SESSION: in the background:$kinds"
+  return 0
+}
+
+# Nothing works any more, or Claude waits for the user: the pulse stops in
+# every case (one must never outlive the work), and the server is told if it
+# believed otherwise.
+finish() {
+  stop_pulse
+  if [ "$(cat "$STATE_FILE" 2>/dev/null)" = "working" ]; then
+    log "closed by $EVENT session=$SESSION"
+    set_state idle
+    send_bg idle
+  fi
+}
 
 # Le processus de Claude Code. `CLAUDE_PID` quand il est fourni (app de
 # bureau) ; sinon on remonte les parents du hook jusqu'au premier processus
 # « claude » : le parent direct est souvent un `sh -c` qui meurt aussitôt,
 # et le pouls aurait cru Claude Code fermé. Introuvable = vide : le pouls ne
-# vérifie plus le processus et le serveur coupe à 60 s sans pouls.
+# vérifie plus le processus, et c'est le silence qui ferme.
 find_claude() {
   if [ -n "${CLAUDE_PID:-}" ] && kill -0 "$CLAUDE_PID" 2>/dev/null; then echo "$CLAUDE_PID"; return; fi
   local pid=$PPID i=0 comm
@@ -269,117 +386,161 @@ find_claude() {
     i=$((i + 1))
   done
 }
-CLAUDE="$(find_claude)"
+
+# The pulse itself saw the end of the work: it says so and leaves.
+pulse_closes() {
+  log "closed by the pulse ($3) session=$SESSION"
+  forget_everyone
+  set_state "$1"
+  send_bg "$2"
+  rm -f "$PULSE_FILE"
+  exit 0
+}
 
 start_pulse() {
   stop_pulse
-  local transcript="$1" start_size
-  start_size="$(size_of "$transcript")"
+  local claude
+  claude="$(find_claude)"
   (
-    elapsed=0
-    since_pulse=0
-    scanned="$start_size"
-    quiet=0
-    while [ "$elapsed" -lt "$MAX_PULSE_SECONDS" ]; do
-      sleep "$CHECK_SECONDS"
-      elapsed=$((elapsed + CHECK_SECONDS))
-      since_pulse=$((since_pulse + CHECK_SECONDS))
+    alone=0
+    pulsed="$(date +%s)"
+    while sleep "$CHECK_SECONDS"; do
       [ "$(cat "$STATE_FILE" 2>/dev/null)" = "working" ] || exit 0
-      if [ -n "$CLAUDE" ] && ! kill -0 "$CLAUDE" 2>/dev/null; then
-        set_state ended; send_bg end; rm -f "$PULSE_FILE"; exit 0
+      if [ -n "$claude" ] && ! kill -0 "$claude" 2>/dev/null; then
+        pulse_closes ended end "Claude Code is gone"
       fi
-      size="$(size_of "$transcript")"
-      if [ "$size" -gt "$scanned" ]; then
-        # Échap ou Ctrl-C, ou une erreur d'API (limite d'usage atteinte,
-        # compte déconnecté : vu le 26/11, 28 min de « travaille » à tort) :
-        # Claude Code l'écrit dans le journal de la session. Seuls les octets
-        # NOUVEAUX sont lus (plus 1 Ko de recouvrement) : relire tout le tour
-        # à chaque fois prenait des secondes sur un long tour, et le pouls
-        # partait toutes les 36 s au lieu de 25 (17/12).
-        from=$((scanned - 1024)); [ "$from" -lt "$start_size" ] && from="$start_size"
-        if tail -c "+$((from + 1))" "$transcript" 2>/dev/null | head -c "$((size - from))" \
-            | grep -qE '"text":"\[Request interrupted by user|"isApiErrorMessage":true'; then
-          set_state idle; send_bg idle; rm -f "$PULSE_FILE"; exit 0
-        fi
-        scanned="$size"; quiet=0
+      # The clock, not a count of checks: after the Mac slept, the pulse
+      # leaves at once, and a sleep longer than the silence allowed closes.
+      now="$(date +%s)"
+      sign="$(last_sign_at)"
+      if [ "$sign" -gt 0 ]; then
+        alone=0
+        [ $((now - sign)) -ge "$QUIET_SECONDS" ] && pulse_closes idle idle "no sign of life"
       else
-        # Rien d'écrit, ou le journal n'existe pas (encore) : ça compte comme
-        # du silence. Un journal qui ne vient jamais ferme donc aussi.
-        [ "$size" -lt "$scanned" ] && scanned="$size"
-        quiet=$((quiet + CHECK_SECONDS))
+        # The main agent's turn is over and its last sub-agent has ended: the
+        # work is finished, unless the main agent takes the result up (see
+        # HANDOVER_CHECKS).
+        alone=$((alone + 1))
+        [ "$alone" -ge "$HANDOVER_CHECKS" ] && pulse_closes idle idle "last sub-agent ended"
       fi
-      if [ "$quiet" -ge "$QUIET_SECONDS" ]; then
-        set_state idle; send_bg idle; rm -f "$PULSE_FILE"; exit 0
-      fi
-      if [ "$since_pulse" -ge "$PULSE_SECONDS" ]; then
-        since_pulse=0
+      # (`now` before `pulsed`: the clock was set back, the pulse must not wait for it.)
+      if [ "$now" -lt "$pulsed" ] || [ $((now - pulsed)) -ge "$PULSE_SECONDS" ]; then
+        pulsed="$now"
         send_bg pulse
       fi
     done
-    set_state idle; send_bg idle; rm -f "$PULSE_FILE"
   ) &
   echo $! > "$PULSE_FILE"
   disown 2>/dev/null || true
 }
 
-begin_work() {
-  local transcript
-  transcript="$(field transcript_path)"
-  # The session's journal is what notices the end of the work when no hook
-  # says it (Échap, an API error, a hang). Without it, never open the phone.
-  if [ -z "$transcript" ]; then
-    log "no transcript ($EVENT) session=$SESSION: ignored"
-    return 0
+# Says « working » unless the server already believes it, with a pulse to keep
+# saying so. Several hooks may get here together (tools ended at once, a
+# prompt with them): the first one starts the work, the others leave.
+resume_work() {
+  working_with_pulse && return 0
+  local begin="$DIR/sessions/$SESSION.begin"
+  if ! mkdir "$begin" 2>/dev/null; then
+    [ $(( $(date +%s) - $(stat -f %m "$begin" 2>/dev/null || echo 0) )) -gt 10 ] || return 0
+    rm -rf "$begin"; mkdir "$begin" 2>/dev/null || return 0
   fi
-  set_state working
-  start_pulse "$transcript"
-  send_bg start
+  # Asked again once alone: a hook slowed down between its first look and
+  # here may get in right after the one that started the work (seen on a
+  # busy Mac: two « start » for five tools ended together).
+  if ! working_with_pulse; then
+    set_state working
+    start_pulse
+    send_bg start
+  fi
+  rmdir "$begin" 2>/dev/null
 }
 
 case "$EVENT" in
   session-start)
     trim_log
+    # The line pasted from Alric made this folder with the shell's own rights.
+    chmod 700 "$DIR"
     # Locks left by a killed plugin (one dated 15/12 was found on 17/12).
     find "$DIR/sessions" \( -name '*.lock' -o -name '*.begin' \) -type d -mmin +60 -exec rm -rf {} + 2>/dev/null
     pair_if_needed &
     ;;
   prompt)
+    # A turn of the main agent begins: a message from the user, or Claude Code
+    # waking it up with what a background task or sub-agent brought back.
     interactive || { log "ignored entry=${CLAUDE_CODE_ENTRYPOINT:-?}"; exit 0; }
     pair_if_needed
-    begin_work
+    touch "$TURN_FILE"
+    resume_work
     ;;
   tool)
-    # Claude reprend après une autorisation donnée (aucun autre hook ne le dit),
-    # ou une session notée « travaille » a perdu son pouls (Mac redémarré).
+    # Un outil vient de finir : son agent travaille. Rien d'autre ne dit que
+    # Claude reprend après une autorisation donnée, qu'une session notée
+    # « travaille » a perdu son pouls (Mac redémarré), ni qu'un agent que
+    # personne n'a annoncé est à l'œuvre.
     interactive || exit 0
-    [ "$(cat "$STATE_FILE" 2>/dev/null)" = "working" ] && pulse_alive && exit 0
-    # Several tools may end together: the first hook starts, the others leave.
-    BEGIN="$DIR/sessions/$SESSION.begin"
-    if ! mkdir "$BEGIN" 2>/dev/null; then
-      [ $(( $(date +%s) - $(stat -f %m "$BEGIN" 2>/dev/null || echo 0) )) -gt 10 ] || exit 0
-      rm -rf "$BEGIN"; mkdir "$BEGIN" 2>/dev/null || exit 0
+    just_closed && exit 0
+    AGENT="$(field agent_id | tr -cd 'A-Za-z0-9_-' | cut -c1-80)"
+    if [ -z "$AGENT" ]; then
+      touch "$TURN_FILE"
+    elif [ -e "$TURN_FILE" ]; then
+      # Never created from here: the main agent's `Stop` may be removing it.
+      touch -c "$TURN_FILE"
+    else
+      mkdir -p "$AGENTS_DIR" && touch "$AGENTS_DIR/$AGENT"
     fi
-    begin_work
-    rmdir "$BEGIN" 2>/dev/null
+    resume_work
     ;;
-  stop|notification)
-    # Fini, ou il attend ta réponse / ton autorisation : il ne travaille plus.
+  stop)
+    # Le tour de l'agent principal est fini. Ses sous-agents encore en cours
+    # travaillent toujours : Claude Code réveillera l'agent principal à leur
+    # fin, et c'est le « Stop » de ce tour-là qui fermera. Le tour n'est
+    # retiré qu'une fois ses sous-agents notés : le pouls ne voit jamais
+    # « plus personne » entre les deux.
     interactive || exit 0
     trim_log
-    # The pulse stops in every case: one must never outlive its session's end.
-    stop_pulse
-    if [ "$(cat "$STATE_FILE" 2>/dev/null)" = "working" ]; then
-      set_state idle
-      send_bg idle
+    if RUNNING="$(background_agents)"; then
+      rm -rf "$AGENTS_DIR"
+      for id in $RUNNING; do mkdir -p "$AGENTS_DIR" && touch "$AGENTS_DIR/$id"; done
     fi
+    rm -f "$TURN_FILE"
+    if agents_left; then
+      log "stop session=$SESSION: sub-agents still at work"
+    else
+      finish
+    fi
+    ;;
+  stop-failure|interrupt)
+    # Une erreur d'API ou Échap coupe le tour, et avec lui ses sous-agents au
+    # premier plan. Qui tourne encore ? Ces deux hooks ne le disent pas : dans
+    # le doute c'est fini, et un sous-agent d'arrière-plan qui travaille
+    # vraiment le redira à son prochain outil.
+    interactive || exit 0
+    forget_everyone
+    finish
+    ;;
+  notification)
+    # Claude attend une réponse ou une autorisation : il ne travaille plus. Le
+    # tour n'est pas fini pour autant : au premier outil il reprend où il en était.
+    interactive || exit 0
+    finish
+    ;;
+  subagent-stop)
+    # Ne dit jamais « fini » : pendant le tour de l'agent principal ça ne
+    # change rien, et après, Claude Code lui rend la main dans la seconde. Le
+    # pouls ferme si cette reprise ne vient pas.
+    AGENT="$(field agent_id | tr -cd 'A-Za-z0-9_-' | cut -c1-80)"
+    [ -n "$AGENT" ] && rm -f "$AGENTS_DIR/$AGENT"
     ;;
   session-end)
     stop_pulse
+    forget_everyone
     if [ -f "$STATE_FILE" ]; then
       rm -f "$STATE_FILE"
       send_bg end
     fi
-    find "$DIR/sessions" -name '*.state' -mtime +2 -delete 2>/dev/null
+    # What sessions that never said goodbye left behind.
+    find "$DIR/sessions" -mindepth 1 -maxdepth 1 \( -name '*.state' -o -name '*.turn' -o -name '*.agents' \) \
+      -mtime +2 -exec rm -rf {} + 2>/dev/null
     ;;
 esac
 exit 0

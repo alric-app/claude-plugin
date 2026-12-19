@@ -10,12 +10,23 @@ In Alric: **Settings › Connect Claude Code**. The app shows one line to paste 
 
 Works with Claude Code in the Terminal and in the Claude desktop app (Code tab). Not with the claude.ai chat, nor with Claude Code sessions in the cloud.
 
+Needs macOS and Claude Code 2.1.335 or later. With an older Claude Code, stopping Claude with Esc locks your apps only after a while (15 minutes at most).
+
+## Update
+
+```
+claude plugin marketplace update alric
+claude plugin update alric@alric
+```
+
+Then quit and reopen Claude Code (or the Claude desktop app): sessions already open keep the previous version's hooks.
+
 ## What it sends
 
 Only these, to Alric's server (Paris):
 
 - the event: working, done, waiting for you;
-- a session number and the time.
+- a session number, the time and the plugin's version.
 
 Never your prompts, your files, your project names or anything Claude writes. The Mac's key stays in `~/.config/alric` (readable by you only).
 
