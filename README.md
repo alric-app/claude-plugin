@@ -10,7 +10,7 @@ In Alric: **Settings › Connect Claude Code**. The app shows one line to paste 
 
 Works with Claude Code in the Terminal and in the Claude desktop app (Code tab). Not with the claude.ai chat, nor with Claude Code sessions in the cloud.
 
-Needs macOS and Claude Code 2.1.335 or later. With an older Claude Code, stopping Claude with Esc locks your apps only after a while (15 minutes at most).
+Needs macOS. Best with an up-to-date Claude Code (2.1.335 or later). An older one still works, a little less precisely: after you stop Claude yourself with Esc, your apps lock again later (15 minutes at most) instead of at once, and a very old version may lock your apps for a few seconds while background sub-agents are still working.
 
 ## Update
 
