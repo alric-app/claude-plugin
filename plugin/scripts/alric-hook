@@ -18,9 +18,12 @@
 #   « travaille » tant que le tour de l'agent principal est en cours, OU qu'un
 #   de ses sous-agents travaille encore après la fin de ce tour ;
 #   « fini » quand tout s'est arrêté, quand Claude attend l'utilisateur
-#   (autorisation, question), à Échap, ou sur une erreur d'API ;
+#   (autorisation, question), à Échap, ou sur une erreur d'API ; il part
+#   quelques secondes après, et seulement si personne n'a repris entre-temps
+#   (0.1.6) ;
 #   une commande laissée en arrière-plan n'est pas Claude qui travaille : elle
-#   ne compte jamais.
+#   ne tient jamais le téléphone ouvert, mais sa fin peut réveiller Claude, et
+#   « fini » l'attend une demi-minute (0.1.7).
 # Ce que le plugin sait, et d'où :
 #   - le tour de l'agent principal : ouvert par `UserPromptSubmit` (une demande,
 #     ou Claude Code qui le réveille avec le résultat d'une tâche), fermé par
@@ -34,6 +37,24 @@
 #   - dans le doute c'est « fini » : quand personne ne dit qui travaille
 #     encore (Échap, erreur d'API), plus personne n'est censé travailler, et
 #     15 min sans le moindre signe de vie ferment toujours.
+#
+# 0.1.7 (21/12) : vu le 20/12 à 13:35, une fin de tour avec deux commandes
+# laissées en arrière-plan ; l'une finit 4 s plus tard et Claude Code réveille
+# l'agent principal avec son résultat : « fini » parti à 3 s, « travaille » à
+# 4 s, le téléphone rebloqué une seconde. Aucun hook ne dit qu'une commande
+# d'arrière-plan a fini ; la liste de `Stop` dit seulement qu'il en reste. Le
+# tour fini avec des commandes encore en cours, la session reste donc
+# « travaille » (pouls compris) une demi-minute : leur fin et le réveil qui la
+# suit arrivent dans ce temps-là sans que le téléphone voie rien. Après, c'est
+# « fini », une fois, même si elles tournent encore (caffeinate, un serveur).
+#
+# 0.1.6 (20/12) : « fini » partait dans l'instant. Vu le 19/12 à 22:50 : une
+# session finit son tour, son compte rendu en réveille une autre 0,1 s plus
+# tard, et le téléphone se rebloquait entre le « fini » de l'une et le
+# « travaille » de l'autre. « fini » attend maintenant quelques secondes : le
+# « start » de l'autre est arrivé avant lui, le serveur voit toujours quelqu'un
+# au travail et ne dit rien au téléphone ; et si la même session a repris, il
+# ne part pas du tout.
 #
 # 0.1.5 (19/12) : avant, « Stop » disait « fini » à la fin du tour de l'agent
 # principal même quand ses sous-agents travaillaient encore, et leur outil
@@ -64,8 +85,9 @@
 # subagent-stop, notification, session-end.
 # Le POULS (« je suis là » toutes les 25 s) tourne tant que Claude travaille.
 # C'est aussi lui qui ferme quand aucun hook ne le dit : Claude Code n'existe
-# plus, plus aucun signe de vie depuis 15 min, ou le dernier sous-agent a fini
-# sans que l'agent principal reprenne.
+# plus, plus aucun signe de vie depuis 15 min, le dernier sous-agent a fini
+# sans que l'agent principal reprenne, ou les commandes laissées en
+# arrière-plan ne l'ont pas réveillé en une demi-minute.
 
 exec >/dev/null 2>&1
 set -u
@@ -85,7 +107,7 @@ URL="https://qbuqijyumbroveaxujjw.supabase.co/functions/v1"
 PUBLISHABLE="sb_publishable_o2gUYpNUDZoN1kOOb3j5cA_tqyw4sZr"
 # Version du plugin, envoyée avec chaque signal (`v`, depuis la 0.1.3) : le
 # serveur sait ainsi à quels Mac il parle. La même que dans plugin.json.
-PLUGIN_VERSION="0.1.5"
+PLUGIN_VERSION="0.1.7"
 PULSE_SECONDS=25
 CHECK_SECONDS=5
 # A prompt received, or a tool finished by any agent of the session, is a sign
@@ -98,6 +120,26 @@ QUIET_SECONDS=$((15 * 60))
 # The pulse closes only if no turn has come after this many checks (10 to
 # 15 s): closing at once would re-block the phone for that second.
 HANDOVER_CHECKS=3
+# A turn that ends may be taken up at once: by another session of this Mac,
+# which Claude Code wakes with what this one brings back (seen 19/12 22:50,
+# its « start » 0.1 s after this « idle »), or by this session itself.
+# « idle » leaves only after this long: the other « start » has then reached
+# the server, which sees someone at work all along and tells the phone
+# nothing; and if this session has gone on, « idle » never leaves.
+HANDOVER_SECONDS=3
+# A turn that ends with commands still running in the background (a build, a
+# test run, a server, `caffeinate`): Claude Code wakes the main agent with
+# what a command brings back when it ends (seen 20/12 13:35, 4 s after the
+# turn), and no hook says a command has ended. For this long after such a turn
+# the session stays « working », its pulse beating: a command that ends
+# meanwhile wakes Claude, whose new turn goes on without the phone seeing
+# anything. Then « idle » leaves once, whatever still runs: a command never
+# holds the phone open longer than this. Half a minute: the phone stays open
+# at most that long after real ends (half the minute promised), and the
+# commands Claude leaves to finish soon (a sleep, a quick test, a server
+# starting) are over by then; one that ends later has let Claude wait long
+# enough for a closed phone to be right.
+COMMANDS_WAKE_SECONDS=30
 # Hooks run side by side: one started by the last tool of a turn may get here
 # after the hook that closed this turn. For this long after « idle », a
 # finished tool belongs to what was just closed and reopens nothing.
@@ -177,6 +219,9 @@ PULSE_FILE="$DIR/sessions/$SESSION.pulse"
 # date is its agent's last sign of life.
 TURN_FILE="$DIR/sessions/$SESSION.turn"
 AGENTS_DIR="$DIR/sessions/$SESSION.agents"
+# Exists, dated the end of the main agent's turn, while commands that turn left
+# in the background may still wake Claude (see COMMANDS_WAKE_SECONDS).
+WAKE_FILE="$DIR/sessions/$SESSION.wake"
 
 # ---------------------------------------------------------------------------
 # Appairage : la ligne copiée depuis Alric dépose un code d'usage unique ici ;
@@ -280,8 +325,20 @@ take_lock() {
   echo "$me" > "$lock/pid"
 }
 
+# Every state written is a new file (`set_state`): the same one still there
+# means nothing has been said since.
+state_file_id() { stat -f '%i %Fm' "$STATE_FILE" 2>/dev/null; }
+
 send_bg() {
+  local closed=""
+  [ "$1" = idle ] && closed="$(state_file_id)"
   (
+    # « idle » waits (see HANDOVER_SECONDS) and leaves only if its close still
+    # stands: a later close tells its own.
+    if [ "$1" = idle ]; then
+      sleep "$HANDOVER_SECONDS"
+      [ "$(state_file_id)" = "$closed" ] || exit 0
+    fi
     local lock="$DIR/sessions/$SESSION.lock" me
     me="$(exec sh -c 'echo $PPID')"   # this subshell's own number (bash 3.2 has no BASHPID)
     take_lock "$lock" "$me"
@@ -319,7 +376,15 @@ just_closed() {
 agents_left() { [ -n "$(ls -A "$AGENTS_DIR" 2>/dev/null)" ]; }
 
 # Nobody of this session works any more, as far as anyone can tell.
-forget_everyone() { rm -f "$TURN_FILE"; rm -rf "$AGENTS_DIR"; }
+forget_everyone() { rm -f "$TURN_FILE" "$WAKE_FILE"; rm -rf "$AGENTS_DIR"; }
+
+# May a command left in the background by the last turn still wake Claude?
+# (Unix time now as $1.)
+commands_may_wake() {
+  local at
+  at="$(stat -f %m "$WAKE_FILE" 2>/dev/null)" || return 1
+  [ $(( $1 - at )) -lt "$COMMANDS_WAKE_SECONDS" ] && [ "$1" -ge "$at" ]
+}
 
 # The last sign of life of the session's agents (Unix time), 0 when nobody is
 # at work: neither a turn of the main agent nor a sub-agent after it.
@@ -332,16 +397,17 @@ last_sign_at() {
   echo "$newest"
 }
 
-# The sub-agents Claude Code itself lists as still running when the main
-# agent's turn ends (`background_tasks` of the Stop hook), one id per line.
-# Fails when the list is not given (an older Claude Code) or cannot be read:
-# what the plugin saw of the sub-agents then stands. Only what is Claude at
-# work on this Mac counts: a shell command, a monitor, a cloud session or an
-# MCP task left in the background never does, so it can never hold the phone
-# open. A kind of task this version does not know does not count either; if
-# it is an agent, its first finished tool says so (`tool`). The kinds met are
-# written to the journal: a new one shows there.
-background_agents() {
+# The tasks Claude Code itself lists as still running when the main agent's
+# turn ends (`background_tasks` of the Stop hook), one per line: « agent <id> »
+# for a sub-agent, « command » for anything else. Fails when the list is not
+# given (an older Claude Code) or cannot be read: what the plugin saw of the
+# sub-agents then stands. Only what is Claude at work on this Mac is an agent:
+# a shell command, a monitor, a cloud session or an MCP task never is, so it
+# can never hold the phone open; but its end may wake Claude (see
+# COMMANDS_WAKE_SECONDS). A kind of task this version does not know is a
+# command; if it is an agent, its first finished tool says so (`tool`). The
+# kinds met are written to the journal: a new one shows there.
+background_tasks() {
   local n i=0 kind id kinds=""
   n="$(printf '%s' "$INPUT" | plutil -extract background_tasks raw -o - - 2>/dev/null)" || return 1
   case "$n" in ''|*[!0-9]*) return 1 ;; esac
@@ -351,7 +417,8 @@ background_agents() {
     case "$kind" in
       subagent|workflow)
         id="$(printf '%s' "$INPUT" | plutil -extract "background_tasks.$i.id" raw -o - - 2>/dev/null | tr -cd 'A-Za-z0-9_-' | cut -c1-80)"
-        echo "${id:-task$i}" ;;
+        echo "agent ${id:-task$i}" ;;
+      *) echo command ;;
     esac
     i=$((i + 1))
   done
@@ -417,11 +484,15 @@ start_pulse() {
         alone=0
         [ $((now - sign)) -ge "$QUIET_SECONDS" ] && pulse_closes idle idle "no sign of life"
       else
-        # The main agent's turn is over and its last sub-agent has ended: the
-        # work is finished, unless the main agent takes the result up (see
-        # HANDOVER_CHECKS).
+        # The main agent's turn is over and no sub-agent works any more: the
+        # work is finished, unless the main agent takes a result up (see
+        # HANDOVER_CHECKS), or a command still running may wake it (see
+        # COMMANDS_WAKE_SECONDS).
         alone=$((alone + 1))
-        [ "$alone" -ge "$HANDOVER_CHECKS" ] && pulse_closes idle idle "last sub-agent ended"
+        if [ "$alone" -ge "$HANDOVER_CHECKS" ] && ! commands_may_wake "$now"; then
+          [ -e "$WAKE_FILE" ] && pulse_closes idle idle "no wake from the commands in the background"
+          pulse_closes idle idle "last sub-agent ended"
+        fi
       fi
       # (`now` before `pulsed`: the clock was set back, the pulse must not wait for it.)
       if [ "$now" -lt "$pulsed" ] || [ $((now - pulsed)) -ge "$PULSE_SECONDS" ]; then
@@ -493,18 +564,24 @@ case "$EVENT" in
   stop)
     # Le tour de l'agent principal est fini. Ses sous-agents encore en cours
     # travaillent toujours : Claude Code réveillera l'agent principal à leur
-    # fin, et c'est le « Stop » de ce tour-là qui fermera. Le tour n'est
-    # retiré qu'une fois ses sous-agents notés : le pouls ne voit jamais
-    # « plus personne » entre les deux.
+    # fin, et c'est le « Stop » de ce tour-là qui fermera. Des commandes
+    # encore en cours peuvent le réveiller aussi : la session attend une
+    # demi-minute avant de fermer (COMMANDS_WAKE_SECONDS), avec un pouls qui
+    # bat, sinon il n'y a rien à attendre. Le tour n'est retiré qu'une fois
+    # tout cela noté : le pouls ne voit jamais « plus personne » entre les deux.
     interactive || exit 0
     trim_log
-    if RUNNING="$(background_agents)"; then
+    rm -f "$WAKE_FILE"
+    if TASKS="$(background_tasks)"; then
       rm -rf "$AGENTS_DIR"
-      for id in $RUNNING; do mkdir -p "$AGENTS_DIR" && touch "$AGENTS_DIR/$id"; done
+      for id in $(printf '%s\n' "$TASKS" | sed -n 's/^agent //p'); do mkdir -p "$AGENTS_DIR" && touch "$AGENTS_DIR/$id"; done
+      printf '%s\n' "$TASKS" | grep -qx command && working_with_pulse && touch "$WAKE_FILE"
     fi
     rm -f "$TURN_FILE"
     if agents_left; then
       log "stop session=$SESSION: sub-agents still at work"
+    elif [ -e "$WAKE_FILE" ]; then
+      log "stop session=$SESSION: commands in the background may wake Claude"
     else
       finish
     fi
@@ -539,7 +616,7 @@ case "$EVENT" in
       send_bg end
     fi
     # What sessions that never said goodbye left behind.
-    find "$DIR/sessions" -mindepth 1 -maxdepth 1 \( -name '*.state' -o -name '*.turn' -o -name '*.agents' \) \
+    find "$DIR/sessions" -mindepth 1 -maxdepth 1 \( -name '*.state' -o -name '*.turn' -o -name '*.agents' -o -name '*.wake' \) \
       -mtime +2 -exec rm -rf {} + 2>/dev/null
     ;;
 esac

@@ -1,6 +1,6 @@
 {
   "name": "alric",
-  "version": "0.1.5",
+  "version": "0.1.7",
   "description": "Opens your Alric modes on your iPhone while Claude Code is working, and blocks them again when it is done. Sends only 'working / done' and a session number: never your prompts, files or project names.",
   "author": { "name": "Alric", "url": "https://alric.app" },
   "homepage": "https://alric.app"
